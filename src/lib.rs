@@ -1,4 +1,4 @@
-pub mod commands;
+pub mod ai;
 pub mod exploits;
 pub mod game_window;
 pub mod internet;

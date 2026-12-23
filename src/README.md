@@ -34,4 +34,9 @@ The SSH builtin accepts `-l username`, `-p port`, and `-P password`; only port 2
 
 The main menu selects Botnet or Horizon and an Easy, Medium, or Hard world setup. Each game creates a fresh directed link graph and simulated keys. In a terminal, `whois <hostname-or-ip>` prints the target's host, organization, location, security tier, and description.
 
+## Horizon and Ollama
+
+Horizon uses the local Ollama server at `127.0.0.1:11434` with `gpt-oss:20b`. If no server is responding, the game starts `ollama serve`; install the model once with `ollama pull gpt-oss:20b`. Horizon runs one planner/executor turn at a time when you select **Run Horizon turn**. Its streaming summaries and function-tool calls are shown in the right-side activity panel; enable Developer mode to inspect the agent bubbles. Ollama's native function-call tools expose simulated Bash plus virtual-file read, write, exact-text edit, and search operations.
+
+The executor can issue any command supported by the game's BashKit shell, including compound commands and pipelines. Commands execute only in the simulated in-game shell and virtual filesystem; SSH resolves only to game nodes, and the shell does not launch host operating-system commands. Command and resource safety is enforced by the game runtime.
 

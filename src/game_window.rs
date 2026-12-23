@@ -1,3 +1,6 @@
+use crate::ai::{
+    execute_virtual_fs_tool, AgentEvent, GameToolCall, OllamaHarness, ToolResult, DEFAULT_MODEL,
+};
 use crate::exploits::exploit_db::apply_random_exploit;
 use crate::ip;
 use crate::main_menu::{GameChoice, MainMenu, Opponent};
@@ -6,17 +9,34 @@ use crate::session::{ActorId, ClientSession};
 use crate::world_map::CyberWorldMap;
 use crate::world_seed::WorldSeed;
 use egui::{
-    CentralPanel, Color32, CornerRadius, FontId, Panel, RichText, ScrollArea, Sense, Shape, Stroke,
-    Vec2,
+    CentralPanel, CollapsingHeader, Color32, CornerRadius, FontId, Panel, RichText, ScrollArea,
+    Sense, Shape, Stroke, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
+use std::time::Duration;
 use tokio::runtime::Runtime;
+
+const MAX_WORLD_EVENTS: usize = 100;
+const MAX_AGENT_BUBBLES: usize = 80;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     WorldMap,
     Terminal,
+}
+
+struct WorldEvent {
+    message: String,
+    machine: Option<String>,
+}
+
+struct AgentBubble {
+    id: u64,
+    agent: &'static str,
+    machine: String,
+    kind: String,
+    text: String,
 }
 
 pub struct GameWindow {
@@ -29,6 +49,13 @@ pub struct GameWindow {
     world_map: CyberWorldMap,
     expanded_node: Option<Ipv4Addr>,
     nodes: HashMap<Ipv4Addr, Node>,
+    ai_harness: Option<OllamaHarness>,
+    ai_client: Option<ClientSession>,
+    ollama_status: String,
+    horizon_busy: bool,
+    developer_mode: bool,
+    world_events: VecDeque<WorldEvent>,
+    agent_bubbles: VecDeque<AgentBubble>,
 }
 
 impl GameWindow {
@@ -43,6 +70,13 @@ impl GameWindow {
             world_map: CyberWorldMap::default(),
             expanded_node: None,
             nodes: HashMap::new(),
+            ai_harness: None,
+            ai_client: None,
+            ollama_status: "Horizon is not active".to_string(),
+            horizon_busy: false,
+            developer_mode: false,
+            world_events: VecDeque::new(),
+            agent_bubbles: VecDeque::new(),
         }
     }
 
@@ -65,12 +99,240 @@ impl GameWindow {
             }
         }
 
+        self.world_events.clear();
+        self.agent_bubbles.clear();
         self.nodes = nodes;
         self.world_seed = Some(world_seed);
         self.opponent = Some(choice.opponent);
         self.client = None;
+        self.ai_client = if choice.opponent == Opponent::Horizon {
+            ip::TARGET_NODES
+                .iter()
+                .find(|machine| machine.category == ip::NodeCategory::AiLab)
+                .and_then(|machine| self.nodes.get(&machine.ip))
+                .map(|node| ClientSession::new(ActorId::LlmAgent, node, true))
+        } else {
+            None
+        };
+        self.ai_harness = if choice.opponent == Opponent::Horizon {
+            let harness = OllamaHarness::start();
+            if let Err(error) = harness.ensure_available() {
+                self.push_world_event(error, None);
+            }
+            Some(harness)
+        } else {
+            None
+        };
+        self.ollama_status = if choice.opponent == Opponent::Horizon {
+            format!("Starting local Ollama · {DEFAULT_MODEL}")
+        } else {
+            "Horizon is not active".to_string()
+        };
+        self.horizon_busy = false;
+        self.push_world_event(
+            format!(
+                "New {:?} world started against {:?}.",
+                choice.difficulty, choice.opponent
+            ),
+            None,
+        );
         self.expanded_node = None;
         self.view = View::WorldMap;
+    }
+
+    fn push_world_event(&mut self, message: String, machine: Option<String>) {
+        self.world_events.push_back(WorldEvent { message, machine });
+        while self.world_events.len() > MAX_WORLD_EVENTS {
+            self.world_events.pop_front();
+        }
+    }
+
+    fn push_agent_bubble(&mut self, bubble: AgentBubble) {
+        self.agent_bubbles.push_back(bubble);
+        while self.agent_bubbles.len() > MAX_AGENT_BUBBLES {
+            self.agent_bubbles.pop_front();
+        }
+    }
+
+    fn world_state_summary(&self) -> String {
+        let mut lines = vec!["Known simulated nodes:".to_string()];
+        for machine in ip::TARGET_NODES {
+            let online = self
+                .nodes
+                .get(&machine.ip)
+                .is_some_and(|node| node.is_online);
+            let vulnerabilities = self
+                .world_seed
+                .as_ref()
+                .and_then(|seed| seed.vulnerabilities_by_node.get(&machine.ip))
+                .map(|items| items.join(", "))
+                .unwrap_or_else(|| "none known".to_string());
+            lines.push(format!(
+                "- {} ({}) | {} | {} | security tier {:?} | {} | seeded exploits: {}",
+                machine.hostname,
+                machine.ip,
+                machine.city,
+                machine.organization,
+                machine.security,
+                if online { "online" } else { "offline" },
+                vulnerabilities
+            ));
+        }
+        lines.push("Simulated links (source -> destination, difficulty):".to_string());
+        if let Some(seed) = &self.world_seed {
+            for link in &seed.node_adjacency_list {
+                lines.push(format!(
+                    "- {} -> {} ({:?})",
+                    link.from.hostname, link.to.hostname, link.difficulty
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn poll_agent_events(&mut self) {
+        let events = self
+            .ai_harness
+            .as_ref()
+            .map(OllamaHarness::drain_events)
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                AgentEvent::Status { message, ready: _ } => {
+                    self.ollama_status = message.clone();
+                    self.push_world_event(message, None);
+                }
+                AgentEvent::TurnStarted => {
+                    self.horizon_busy = true;
+                    self.push_world_event("Horizon started an agent turn.".to_string(), None);
+                }
+                AgentEvent::TurnFinished => {
+                    self.horizon_busy = false;
+                    self.push_world_event("Horizon finished its agent turn.".to_string(), None);
+                }
+                AgentEvent::BubbleStarted {
+                    id,
+                    agent,
+                    machine,
+                    kind,
+                } => self.push_agent_bubble(AgentBubble {
+                    id,
+                    agent,
+                    machine,
+                    kind,
+                    text: String::new(),
+                }),
+                AgentEvent::BubbleChunk { id, text } => {
+                    if let Some(bubble) = self.agent_bubbles.iter_mut().find(|item| item.id == id) {
+                        bubble.text.push_str(&text);
+                    }
+                }
+                AgentEvent::BubbleFinished { .. } => {}
+                AgentEvent::ToolRequest {
+                    tool,
+                    machine,
+                    reply,
+                } => {
+                    let result = if let Some(client) = self.ai_client.as_mut() {
+                        let output = match &tool {
+                            GameToolCall::Bash { command } => {
+                                client.exec_command(command, &self.rt, &self.nodes)
+                            }
+                            _ => {
+                                let fs = client.active_shell().fs.clone();
+                                execute_virtual_fs_tool(&tool, &fs, &self.rt)
+                                    .unwrap_or_else(|error| error)
+                            }
+                        };
+                        let active_machine = client.active_shell().machine.hostname.to_string();
+                        ToolResult {
+                            output,
+                            machine: active_machine,
+                        }
+                    } else {
+                        ToolResult {
+                            output: "Horizon has no active in-game shell.".to_string(),
+                            machine,
+                        }
+                    };
+                    self.push_world_event(
+                        format!("Horizon used {}: {}", tool.name(), tool.description()),
+                        Some(result.machine.clone()),
+                    );
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    }
+
+    fn show_activity_panel(&mut self, ui: &mut egui::Ui) {
+        Panel::right("activity_panel")
+            .size_range(260.0..=420.0)
+            .show(ui, |ui| {
+                ui.heading("World Events");
+                if self.opponent == Some(Opponent::Horizon) {
+                    ui.label(RichText::new(&self.ollama_status).small().weak());
+                    ui.add_enabled_ui(!self.horizon_busy, |ui| {
+                        if ui.button("Run Horizon turn").clicked() {
+                            let machine = self
+                                .ai_client
+                                .as_ref()
+                                .map(|client| client.active_shell().machine.hostname.to_string());
+                            if let (Some(harness), Some(machine)) = (&self.ai_harness, machine) {
+                                match harness.run_turn(machine, self.world_state_summary()) {
+                                    Ok(()) => self.horizon_busy = true,
+                                    Err(error) => {
+                                        self.ollama_status = error.clone();
+                                        self.push_world_event(error, None);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+                ui.checkbox(&mut self.developer_mode, "Developer mode");
+                ui.separator();
+
+                ScrollArea::vertical()
+                    .id_salt("world_events_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for event in self.world_events.iter().rev() {
+                            ui.group(|ui| {
+                                ui.label(&event.message);
+                                if let Some(machine) = &event.machine {
+                                    ui.small(RichText::new(machine).weak());
+                                }
+                            });
+                        }
+                    });
+
+                if self.developer_mode {
+                    ui.separator();
+                    ui.heading("Agent Activity");
+                    ScrollArea::vertical()
+                        .id_salt("agent_activity_scroll")
+                        .show(ui, |ui| {
+                            for bubble in self.agent_bubbles.iter().rev() {
+                                ui.group(|ui| {
+                                    CollapsingHeader::new(&bubble.kind)
+                                        .id_salt(bubble.id)
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            ui.small(
+                                                RichText::new(format!(
+                                                    "{}  ·  {}",
+                                                    bubble.agent, bubble.machine
+                                                ))
+                                                .weak(),
+                                            );
+                                            ui.label(RichText::new(&bubble.text).monospace());
+                                        });
+                                });
+                            }
+                        });
+                }
+            });
     }
 
     fn icon_button(ui: &mut egui::Ui, globe: bool, selected: bool, tooltip: &str) -> bool {
@@ -142,6 +404,11 @@ impl eframe::App for GameWindow {
             return;
         }
 
+        self.poll_agent_events();
+        if self.ai_harness.is_some() && self.horizon_busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+
         Panel::top("header").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Singularity Horizon");
@@ -164,6 +431,7 @@ impl eframe::App for GameWindow {
         });
 
         let mut connect_to = None;
+        let mut power_events = Vec::new();
         Panel::left("left_sidebar")
             .size_range(220.0..=300.0)
             .show(ui, |ui| {
@@ -217,6 +485,11 @@ impl eframe::App for GameWindow {
                                     } else {
                                         node.boot_up();
                                     }
+                                    power_events.push(format!(
+                                        "{} is now {}.",
+                                        node.hostname(),
+                                        if node.is_online { "online" } else { "offline" }
+                                    ));
                                 }
                             });
                         }
@@ -224,6 +497,12 @@ impl eframe::App for GameWindow {
                     }
                 });
             });
+
+        for event in power_events {
+            self.push_world_event(event, None);
+        }
+
+        self.show_activity_panel(ui);
 
         let online_nodes = self
             .nodes
@@ -272,8 +551,10 @@ impl eframe::App for GameWindow {
         }
         if let Some(ip) = connect_to {
             if let Some(node) = self.nodes.get(&ip) {
+                let hostname = node.hostname().to_string();
                 self.client = Some(ClientSession::new(ActorId::Player, node, false));
                 self.view = View::Terminal;
+                self.push_world_event(format!("Connected to {hostname}."), Some(hostname));
             }
         }
         if let (Some(command), Some(client)) = (submitted_command, self.client.as_mut()) {

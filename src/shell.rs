@@ -236,4 +236,19 @@ mod tests {
         assert!(output.contains(machine.organization));
         assert!(output.contains(machine.description));
     }
+
+    #[test]
+    fn simulated_shell_accepts_compound_commands_and_pipelines() {
+        let rt = Runtime::new().unwrap();
+        let machine = &TARGET_NODES[0];
+        let seed = WorldSeed::generate(DifficultyLevel::Easy);
+        let node = Node::new(machine, &rt, seed.key_for(machine));
+        let nodes: HashMap<Ipv4Addr, Node> = [(machine.ip, node)].into();
+        let mut client =
+            ClientSession::new(ActorId::LlmAgent, nodes.get(&machine.ip).unwrap(), true);
+
+        let output = client.exec_command("echo simulated | wc -l", &rt, &nodes);
+
+        assert_eq!(output.trim(), "1");
+    }
 }
