@@ -1,0 +1,19 @@
+[package]
+name = "aiinc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# UI framework
+egui = "0.36.2"
+# Terminal widget
+egui_simple_term = "0.1"
+# Eframe for windowing
+eframe = { version = "0.36.2", features = ["glow"] }
+rand = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+shell-words = "1.1"
+bashkit = "0.25"
+tokio = { version = "1", features = ["rt", "macros"] }
+
+
