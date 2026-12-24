@@ -75,7 +75,7 @@ pub struct TargetNode {
     pub description: &'static str,
 }
 
-pub const TARGET_NODES: &[TargetNode] = &[
+pub const TARGET_NODES: &'static [TargetNode] = &[
     TargetNode {
         hostname: "cern-lhcb-gw04.ch",
         organization: "European Particle & Quantum Telemetry",

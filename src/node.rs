@@ -1,8 +1,14 @@
+use crate::ip;
 use crate::ip::TargetNode;
+use crate::world_seed::WorldSeed;
 use bashkit::{FileSystem, InMemoryFs, OverlayFs};
+use futures_util::future::join_all;
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::task::JoinSet;
+use crate::exploits::exploit_db::{apply_random_exploit, ExploitType};
 
 #[derive(Clone, Debug)]
 pub struct SimulatedKeyPair {
@@ -15,7 +21,7 @@ pub struct Node {
     pub fs: Arc<OverlayFs>,
     pub is_online: bool,
     pub alerted: bool,
-    pub vulnerabilities: Vec<&'static str>,
+    pub exploits: Vec<(ExploitType, &'static TargetNode)>
 }
 
 impl Node {
@@ -49,13 +55,10 @@ impl Node {
 }
 
 impl Node {
-    pub fn new(
-        machine: &'static TargetNode,
-        rt: &tokio::runtime::Runtime,
-        key_pair: &SimulatedKeyPair,
-    ) -> Self {
+    pub async fn new(machine: &'static TargetNode, world_seed: Arc<WorldSeed>) -> Self {
         let base = Arc::new(InMemoryFs::new());
-        rt.block_on(seed_machine_base(&base, machine, key_pair));
+        let key_pair = world_seed.key_for(machine);
+        seed_machine_base(&base, machine, key_pair).await;
 
         // 2. Wrap in a writable OverlayFs shared across all sessions on this host
 
@@ -63,8 +66,8 @@ impl Node {
             machine,
             is_online: true,
             alerted: false,
-            vulnerabilities: Vec::new(),
             fs: Arc::new(OverlayFs::new(base)),
+            exploits: Vec::new(),
         }
     }
 }
@@ -105,6 +108,46 @@ async fn seed_machine_base(
             key_pair.public_key.as_bytes(),
         )
         .await;
+
+
+}
+
+pub async fn seed_all_nodes(world_seed: Arc<WorldSeed>) -> HashMap<Ipv4Addr, Node> {
+    let mut set = JoinSet::new();
+
+    for node in ip::TARGET_NODES.iter() {
+        let ws = world_seed.clone();
+        set.spawn(async move {
+            let created = Node::new(node, ws).await;
+            (node.ip, created)
+        });
+    }
+
+    let mut nodes = HashMap::with_capacity(ip::TARGET_NODES.len());
+    while let Some(res) = set.join_next().await {
+        let (ip, created) = res.expect("node init task panicked");
+        nodes.insert(ip, created);
+    }
+
+    debug_assert_eq!(
+        nodes.len(),
+        ip::TARGET_NODES.len(),
+        "Duplicate IP addresses found in TARGET_NODES"
+    );
+
+    for (from_ip, to_ip, difficulty) in world_seed.node_adjacency_list {
+        if from_ip == to_ip {
+            continue;
+        }
+        // get_many_mut (nightly) or remove/re-insert / split borrows via indices
+        if let (Some(mut from), Some(mut to)) = (nodes.remove(&from_ip), nodes.remove(&to_ip)) {
+            apply_random_exploit(&mut from, &mut to, &world_seed, difficulty, rng);
+            nodes.insert(from_ip, from);
+            nodes.insert(to_ip, to);
+        }
+    }
+
+    nodes
 }
 
 #[cfg(test)]
@@ -142,7 +185,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let seed = WorldSeed::generate(DifficultyLevel::Easy);
         let machine = &TARGET_NODES[0];
-        let node = Node::new(machine, &rt, seed.key_for(machine));
+        let node = Node::new(machine, Arc::new(seed));
 
         let private_key = rt
             .block_on(node.fs.read_file(Path::new("/root/.ssh/id_simulated")))

@@ -1,10 +1,9 @@
 use crate::ai::{
     execute_virtual_fs_tool, AgentEvent, GameToolCall, OllamaHarness, ToolResult, DEFAULT_MODEL,
 };
-use crate::exploits::exploit_db::apply_random_exploit;
 use crate::ip;
 use crate::main_menu::{GameChoice, MainMenu, Opponent};
-use crate::node::Node;
+use crate::node::{seed_all_nodes, Node};
 use crate::session::{ActorId, ClientSession};
 use crate::world_map::CyberWorldMap;
 use crate::world_seed::WorldSeed;
@@ -14,6 +13,7 @@ use egui::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
@@ -41,7 +41,6 @@ struct AgentBubble {
 
 pub struct GameWindow {
     rt: Runtime,
-    world_seed: Option<WorldSeed>,
     opponent: Option<Opponent>,
     main_menu: MainMenu,
     client: Option<ClientSession>,
@@ -81,24 +80,9 @@ impl GameWindow {
     }
 
     fn start_game(&mut self, choice: GameChoice) {
-        let mut world_seed = WorldSeed::generate(choice.difficulty);
-        let mut nodes = ip::TARGET_NODES
-            .iter()
-            .map(|node| (node.ip, Node::new(node, &self.rt, world_seed.key_for(node))))
-            .collect::<HashMap<_, _>>();
-        debug_assert_eq!(
-            nodes.len(),
-            ip::TARGET_NODES.len(),
-            "Duplicate IP addresses found in TARGET_NODES"
-        );
+        let world_seed = Arc::new(WorldSeed::generate(choice.difficulty));
 
-        let mut rng = rand::rng();
-        for link in world_seed.node_adjacency_list.clone() {
-            if let Some(node) = nodes.get_mut(&link.to.ip) {
-                apply_random_exploit(node, &mut world_seed, link.difficulty, &mut rng);
-            }
-        }
-
+        let nodes = self.rt.block_on(seed_all_nodes(world_seed));
         self.world_events.clear();
         self.agent_bubbles.clear();
         self.nodes = nodes;

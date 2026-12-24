@@ -1,24 +1,28 @@
-use crate::exploits::exploit_db::DifficultyLevel;
+use crate::exploits::exploit_db::{apply_random_exploit, sample_exploit, DifficultyLevel, ExploitType};
 use crate::ip::{TargetNode, TARGET_NODES};
-use crate::node::SimulatedKeyPair;
+use crate::node::{Node, SimulatedKeyPair};
 use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::net::Ipv4Addr;
 use std::ops::Range;
+use rand::RngExt;
+use crate::exploits::exploit_db::ExploitType::PlainTextPassword;
+use crate::ip;
 
 #[derive(Clone)]
 pub struct Link {
     pub from: &'static TargetNode,
     pub to: &'static TargetNode,
     pub difficulty: DifficultyLevel,
+    pub exploit: ExploitType
 }
 
 impl Debug for Link {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Link {{ from: {}, to: {}, difficulty: {:?} }}",
-            self.from.ip, self.to.ip, self.difficulty
+            "Link {{ from: {}, to: {}, difficulty: {:?}, exploit: {:?} }}",
+            self.from.ip, self.to.ip, self.difficulty, self.exploit
         )
     }
 }
@@ -28,7 +32,6 @@ impl Debug for Link {
 pub struct WorldSeed {
     pub ssh_keys: HashMap<Ipv4Addr, SimulatedKeyPair>,
     pub node_adjacency_list: Vec<Link>,
-    pub vulnerabilities_by_node: HashMap<Ipv4Addr, Vec<&'static str>>,
 }
 
 struct GenerationSettings {
@@ -57,7 +60,7 @@ impl GenerationSettings {
 
 impl WorldSeed {
     /// Generates simulated keypairs and a random directed network for a new game.
-    pub fn generate(game_difficulty: DifficultyLevel) -> Self {
+    pub fn generate(game_difficulty: DifficultyLevel, rng: &mut impl rand::Rng) -> Self {
         let ssh_keys = TARGET_NODES
             .iter()
             .map(|machine| {
@@ -81,17 +84,18 @@ impl WorldSeed {
             if to_index >= from_index {
                 to_index += 1;
             }
+            let exploit_difficulty = sample_link_difficulty(settings.link_difficulty_weights, rng);
             node_adjacency_list.push(Link {
                 from: &TARGET_NODES[from_index],
                 to: &TARGET_NODES[to_index],
-                difficulty: sample_link_difficulty(settings.link_difficulty_weights),
+                difficulty: exploit_difficulty,
+                exploit: sample_exploit(exploit_difficulty, rng).unwrap_or(ExploitType::PlainTextPassword),
             });
         }
 
         Self {
             ssh_keys,
             node_adjacency_list,
-            vulnerabilities_by_node: HashMap::new(),
         }
     }
 
@@ -100,10 +104,11 @@ impl WorldSeed {
             .get(&machine.ip)
             .expect("world seed must contain a keypair for every machine")
     }
+
 }
 
-fn sample_link_difficulty(weights: [f32; 3]) -> DifficultyLevel {
-    let roll = rand::random::<f32>();
+fn sample_link_difficulty(weights: [f32; 3], rng: &mut impl rand::Rng) -> DifficultyLevel {
+    let roll = rng.random::<f32>();
     if roll < weights[0] {
         DifficultyLevel::Easy
     } else if roll < weights[0] + weights[1] {
